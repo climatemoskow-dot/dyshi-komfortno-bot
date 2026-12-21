@@ -82,7 +82,11 @@ def get_client_count():
         return conn.execute(
             "SELECT COUNT(*) FROM clients"
         ).fetchone()[0]
-
+def get_matched_client_count():
+    with db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM clients WHERE telegram_id IS NOT NULL"
+        ).fetchone()[0]
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
