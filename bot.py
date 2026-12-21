@@ -31,12 +31,12 @@ menu = ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 admin_keyboard = ReplyKeyboardMarkup(
     [
         ["Количество подписчиков", "Количество клиентов"],
+        ["Совпадения с Telegram"],
         ["Загрузить базу Excel", "Рассылка клиентам"],
         ["Отмена"],
     ],
     resize_keyboard=True,
 )
-
 
 def db():
     return sqlite3.connect(DB)
