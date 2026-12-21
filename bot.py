@@ -207,10 +207,23 @@ async def import_excel(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if name in header_map:
                     return header_map[name]
             return None
+fio_col = find_column(["фио"])
+surname_col = find_column(["фамилия"])
+first_name_col = find_column(["имя"])
+patronymic_col = find_column(["отчество"])
 
-        name_col = find_column(["фио", "имя", "фамилия"])
-        phone_col = find_column(["телефон", "телефонклиента", "телефонпоиск"])
-        email_col = find_column(["email", "почта", "электроннаяпочта"])
+phone_col = find_column([
+    "телефон",
+    "телефонклиента",
+    "телефонпоиск"
+])
+
+email_col = find_column([
+    "email",
+    "почта",
+    "электроннаяпочта",
+    "emailпоиск"
+])
 
         if phone_col is None:
             workbook.close()
