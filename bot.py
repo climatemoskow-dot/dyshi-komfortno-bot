@@ -247,11 +247,16 @@ email_col = find_column([
                     skipped += 1
                     continue
 
-                name = str(row[name_col]).strip() if (
-                    name_col is not None
-                    and name_col < len(row)
-                    and row[name_col]
-                ) else ""
+                if fio_col is not None and fio_col < len(row) and row[fio_col]:
+    name = str(row[fio_col]).strip()
+else:
+    name_parts = []
+
+    for col in [surname_col, first_name_col, patronymic_col]:
+        if col is not None and col < len(row) and row[col]:
+            name_parts.append(str(row[col]).strip())
+
+    name = " ".join(name_parts)
 
                 email = str(row[email_col]).strip() if (
                     email_col is not None
