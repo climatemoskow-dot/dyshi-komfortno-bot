@@ -1,8 +1,11 @@
 
 import os
+import re
 import sqlite3
 import asyncio
+from io import BytesIO
 
+from openpyxl import load_workbook
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 from telegram.error import TelegramError
 from telegram.ext import (
@@ -27,36 +30,65 @@ menu = ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 admin_keyboard = ReplyKeyboardMarkup(
     [
-        ["Количество подписчиков", "Рассылка клиентам"],
+        ["Количество подписчиков", "Количество клиентов"],
+        ["Загрузить базу Excel", "Рассылка клиентам"],
         ["Отмена"],
     ],
     resize_keyboard=True,
 )
 
 
+def db():
+    return sqlite3.connect(DB)
+
+
 def init_db():
-    with sqlite3.connect(DB) as conn:
+    with db() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS subscribers (
                 user_id INTEGER PRIMARY KEY
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS clients (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT,
+                phone TEXT UNIQUE,
+                email TEXT,
+                telegram_id INTEGER
+            )
+        """)
+
+
+def normalize_phone(value):
+    if not value:
+        return ""
+    digits = re.sub(r"\D", "", str(value))
+    if len(digits) == 11 and digits.startswith("8"):
+        digits = "7" + digits[1:]
+    return digits
 
 
 def get_subscribers():
-    with sqlite3.connect(DB) as conn:
+    with db() as conn:
         return [
             row[0] for row in
             conn.execute("SELECT user_id FROM subscribers").fetchall()
         ]
 
 
+def get_client_count():
+    with db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM clients"
+        ).fetchone()[0]
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Здравствуйте! Это официальный бот компании «Дыши Комфортно».\n\n"
         "Проектируем, поставляем и монтируем системы вентиляции "
-        "и кондиционирования.\n\n"
-        "Выберите нужный раздел:",
+        "и кондиционирования.\n\nВыберите нужный раздел:",
         reply_markup=menu,
     )
 
@@ -65,8 +97,7 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
 
-    context.user_data["broadcast_mode"] = False
-
+    context.user_data.clear()
     await update.message.reply_text(
         "Панель администратора:",
         reply_markup=admin_keyboard,
@@ -75,7 +106,7 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id == ADMIN_ID:
-        context.user_data["broadcast_mode"] = False
+        context.user_data.clear()
         await update.message.reply_text(
             "Действие отменено.",
             reply_markup=admin_keyboard,
@@ -86,11 +117,28 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     contact = update.message.contact
     user = update.effective_user
 
+    # Принимаем только собственный контакт пользователя
+    if contact.user_id and contact.user_id != user.id:
+        await update.message.reply_text(
+            "Пожалуйста, отправьте именно свой номер телефона."
+        )
+        return
+
+    phone = normalize_phone(contact.phone_number)
+
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO clients (name, phone, telegram_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(phone) DO UPDATE SET
+                telegram_id = excluded.telegram_id
+        """, (user.full_name, phone, user.id))
+
     if ADMIN_ID:
         await context.bot.send_message(
             chat_id=ADMIN_ID,
             text=(
-                "Новая заявка из Telegram-бота:\n"
+                "Клиент поделился контактом:\n"
                 f"Имя: {user.full_name}\n"
                 f"Телефон: {contact.phone_number}\n"
                 f"Telegram ID: {user.id}"
@@ -98,9 +146,123 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     await update.message.reply_text(
-        "Спасибо! Номер передан менеджеру. Мы свяжемся с вами.",
+        "Спасибо! Контакт сохранён. Менеджер сможет связаться с вами.",
         reply_markup=menu,
     )
+
+
+async def import_excel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    message = update.message
+
+    if user.id != ADMIN_ID:
+        return
+
+    if not context.user_data.get("awaiting_excel"):
+        return
+
+    document = message.document
+    if not document or not document.file_name.lower().endswith(".xlsx"):
+        await message.reply_text("Пришлите файл Excel в формате .xlsx.")
+        return
+
+    if document.file_size and document.file_size > 10 * 1024 * 1024:
+        await message.reply_text("Файл слишком большой. Максимум 10 МБ.")
+        return
+
+    try:
+        file = await context.bot.get_file(document.file_id)
+        buffer = BytesIO()
+        await file.download_to_memory(out=buffer)
+        buffer.seek(0)
+
+        workbook = load_workbook(buffer, read_only=True, data_only=True)
+        sheet = workbook.active
+        rows = sheet.iter_rows(values_only=True)
+
+        headers = next(rows, None)
+        if not headers:
+            await message.reply_text("В Excel нет заголовков.")
+            return
+
+        def clean_header(value):
+            return re.sub(r"[^а-яa-z]", "", str(value or "").lower())
+
+        header_map = {
+            clean_header(value): index
+            for index, value in enumerate(headers)
+        }
+
+        def find_column(names):
+            for name in names:
+                if name in header_map:
+                    return header_map[name]
+            return None
+
+        name_col = find_column(["фио", "имя", "фамилия"])
+        phone_col = find_column(["телефон", "телефонклиента", "телефонпоиск"])
+        email_col = find_column(["email", "почта", "электроннаяпочта"])
+
+        if phone_col is None:
+            workbook.close()
+            await message.reply_text(
+                "Не нашёл столбец «Телефон».\n"
+                "Проверьте заголовок в первой строке Excel."
+            )
+            return
+
+        imported = 0
+        skipped = 0
+
+        with db() as conn:
+            for row in rows:
+                if phone_col >= len(row):
+                    skipped += 1
+                    continue
+
+                phone = normalize_phone(row[phone_col])
+                if not phone:
+                    skipped += 1
+                    continue
+
+                name = str(row[name_col]).strip() if (
+                    name_col is not None
+                    and name_col < len(row)
+                    and row[name_col]
+                ) else ""
+
+                email = str(row[email_col]).strip() if (
+                    email_col is not None
+                    and email_col < len(row)
+                    and row[email_col]
+                ) else ""
+
+                conn.execute("""
+                    INSERT INTO clients (name, phone, email)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(phone) DO UPDATE SET
+                        name = excluded.name,
+                        email = excluded.email
+                """, (name, phone, email))
+                imported += 1
+
+        workbook.close()
+        context.user_data["awaiting_excel"] = False
+
+        await message.reply_text(
+            "Импорт завершён!\n"
+            f"Обработано строк: {imported}\n"
+            f"Пропущено строк: {skipped}\n"
+            f"Всего клиентов в базе: {get_client_count()}",
+            reply_markup=admin_keyboard,
+        )
+
+    except Exception as error:
+        context.user_data["awaiting_excel"] = False
+        await message.reply_text(
+            f"Не удалось обработать Excel: {error}",
+            reply_markup=admin_keyboard,
+        )
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -108,28 +270,44 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
     text = message.text or ""
 
-    # Панель администратора
     if user.id == ADMIN_ID:
 
         if text == "Количество подписчиков":
-            count = len(get_subscribers())
             await message.reply_text(
-                f"Подписчиков на рассылку: {count}",
+                f"Подписчиков на акции: {len(get_subscribers())}",
                 reply_markup=admin_keyboard,
+            )
+            return
+
+        if text == "Количество клиентов":
+            await message.reply_text(
+                f"Клиентов в базе: {get_client_count()}",
+                reply_markup=admin_keyboard,
+            )
+            return
+
+        if text == "Загрузить базу Excel":
+            context.user_data["awaiting_excel"] = True
+            context.user_data["broadcast_mode"] = False
+            await message.reply_text(
+                "Отправьте Excel-файл формата .xlsx.\n"
+                "Нужен столбец «Телефон».\n"
+                "Для отмены нажмите «Отмена»."
             )
             return
 
         if text == "Рассылка клиентам":
             context.user_data["broadcast_mode"] = True
+            context.user_data["awaiting_excel"] = False
             await message.reply_text(
-                "Отправь сюда текст или фотографию с подписью.\n"
-                "Я разошлю сообщение всем подписчикам.\n\n"
-                "Для отмены нажми «Отмена»."
+                "Отправьте текст или фотографию с подписью.\n"
+                "Сообщение получат только подписчики на акции.\n"
+                "Для отмены нажмите «Отмена»."
             )
             return
 
         if text == "Отмена":
-            context.user_data["broadcast_mode"] = False
+            context.user_data.clear()
             await message.reply_text(
                 "Отменено.",
                 reply_markup=admin_keyboard,
@@ -154,18 +332,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     failed += 1
 
             context.user_data["broadcast_mode"] = False
-
             await message.reply_text(
-                f"Рассылка завершена.\n"
-                f"Отправлено: {sent}\n"
-                f"Ошибок: {failed}",
+                f"Рассылка завершена.\nОтправлено: {sent}\nОшибок: {failed}",
                 reply_markup=admin_keyboard,
             )
             return
 
-    # Подписка и отписка
     if text == "Получать акции":
-        with sqlite3.connect(DB) as conn:
+        with db() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO subscribers (user_id) VALUES (?)",
                 (user.id,),
@@ -177,7 +351,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "Отписаться от акций":
-        with sqlite3.connect(DB) as conn:
+        with db() as conn:
             conn.execute(
                 "DELETE FROM subscribers WHERE user_id = ?",
                 (user.id,),
@@ -188,7 +362,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Основное меню
     if text == "Наши услуги":
         await message.reply_text(
             "Наши услуги:\n"
@@ -197,7 +370,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• Проектирование систем\n"
             "• Поставка оборудования\n"
             "• Монтаж и обслуживание\n\n"
-            "Чтобы обсудить ваш объект, нажмите «Оставить заявку»."
+            "Чтобы обсудить объект, нажмите «Оставить заявку»."
         )
 
     elif text == "Оставить заявку":
@@ -213,20 +386,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             one_time_keyboard=True,
         )
         await message.reply_text(
-            "Чтобы менеджер мог связаться с вами, отправьте номер телефона "
-            "кнопкой ниже. Он будет передан менеджеру компании.",
+            "Чтобы менеджер мог связаться с вами, отправьте номер "
+            "телефона кнопкой ниже.",
             reply_markup=contact_keyboard,
         )
 
     elif text == "Акции и предложения":
         await message.reply_text(
             "Актуальные акции и специальные предложения компании "
-            "пока уточняются. Подпишитесь на акции, чтобы получать новости."
+            "уточняются. Подпишитесь на акции, чтобы получать новости."
         )
 
     elif text == "Связаться с нами":
         await message.reply_text(
-            "Напишите ваш вопрос или оставьте заявку — менеджер свяжется с вами."
+            "Напишите ваш вопрос или оставьте заявку."
         )
 
     elif text == "Назад в меню":
@@ -261,6 +434,9 @@ def main():
     if not TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN")
 
+    if not ADMIN_ID:
+        raise RuntimeError("Не задан ADMIN_ID")
+
     init_db()
 
     app = Application.builder().token(TOKEN).build()
@@ -269,6 +445,9 @@ def main():
     app.add_handler(CommandHandler("admin", admin))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(MessageHandler(filters.CONTACT, handle_contact))
+    app.add_handler(
+        MessageHandler(filters.Document.ALL, import_excel)
+    )
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.PHOTO) & ~filters.COMMAND,
