@@ -282,6 +282,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=admin_keyboard,
             )
             return
+            if text == "Совпадения с Telegram":
+    matched = get_matched_client_count()
+    total = get_client_count()
+    unmatched = total - matched
+
+    await message.reply_text(
+        "Сопоставление клиентов:\n\n"
+        f"Всего клиентов: {total}\n"
+        f"Есть Telegram: {matched}\n"
+        f"Пока не найдены: {unmatched}",
+        reply_markup=admin_keyboard,
+    )
+    return
 
         if text == "Количество клиентов":
             await message.reply_text(
