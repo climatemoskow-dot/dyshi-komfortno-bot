@@ -63,9 +63,14 @@ def init_db():
 def normalize_phone(value):
     if not value:
         return ""
+
     digits = re.sub(r"\D", "", str(value))
-    if len(digits) == 11 and digits.startswith("8"):
+
+    if len(digits) == 10:
+        digits = "7" + digits
+    elif len(digits) == 11 and digits.startswith("8"):
         digits = "7" + digits[1:]
+
     return digits
 
 
